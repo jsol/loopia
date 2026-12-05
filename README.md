@@ -14,6 +14,22 @@ It needs the public address on the machine itself (a server that is also
 the router, or has the address on its interface). Behind NAT it says so
 and fails.
 
+Where the addresses come from:
+
+- **systemd-networkd**, when it runs: its varlink socket
+  (`/run/systemd/netif/io.systemd.Network`, method `Describe`) lists every
+  interface's addresses. loopia takes the global ones that are not
+  temporary, deprecated or tentative, and prefers what the provider handed
+  out (DHCPv4/DHCPv6) over static or router-advertised ones. It is a Unix
+  socket, so this works even when the service has no network of its own
+  (`PrivateNetwork=yes`).
+- **Otherwise the kernel's route choice**: a UDP socket "connected" to a
+  public address (nothing is sent) tells which source address would be
+  used. This needs the host's network.
+
+`LOOPIA_INTERFACE=enp3s0` (or `--interface`) limits it to one interface;
+that needs networkd.
+
 ## Install
 
 From the apt repository (apt.fika.dev):
@@ -51,6 +67,36 @@ sudo env CREDENTIALS_DIRECTORY=/etc/loopia python3 /usr/lib/loopia/loopia.py --f
 - API calls are paced at one per second (Loopia allows 60 a minute).
 - Errors are logged at error priority in the journal and the service fails,
   so `OnFailure=` and journal-watching monitoring see them.
+
+## Without a network of its own (egress)
+
+The packaged `loopia.service` has network access (`AF_INET`, `AF_INET6`,
+`AF_UNIX`). It can run fully isolated instead, reaching only Loopia's API
+through an [egress](https://github.com/jsol/egress) proxy socket: with
+`EGRESS_SOCKET` set, the API calls go to that Unix socket as `CONNECT
+api.loopia.se:443`, with TLS end to end. With networkd giving the
+addresses, nothing else needs the network. A drop-in,
+`/etc/systemd/system/loopia.service.d/50-site.conf`:
+
+```ini
+[Unit]
+Wants=egress@loopia.socket
+After=egress@loopia.socket
+
+[Service]
+PrivateNetwork=yes
+RestrictAddressFamilies=
+RestrictAddressFamilies=AF_UNIX
+Environment=EGRESS_SOCKET=/run/egress/loopia.sock
+Environment=LOOPIA_INTERFACE=enp3s0
+```
+
+and egress's `/etc/egress/loopia.conf`:
+
+```
+unit loopia.service
+allow api.loopia.se
+```
 
 ```sh
 journalctl -u loopia.service

@@ -4,10 +4,13 @@
 """
 import argparse
 import io
+import ipaddress
 import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -83,13 +86,13 @@ class LoopiaTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addresses = {"A": NEW}
-        patcher = mock.patch.object(loopia, "current_addresses", lambda: dict(self.addresses))
+        patcher = mock.patch.object(loopia, "current_addresses", lambda interface=None: dict(self.addresses))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.api = FakeAPI(zones())
 
     def run_once(self, dry_run=False, old=None, api=None):
-        args = argparse.Namespace(dry_run=dry_run, old=old)
+        args = argparse.Namespace(dry_run=dry_run, old=old, interface=None)
         out, err = io.StringIO(), io.StringIO()
         client = loopia.Loopia("u", "p", proxy=api or self.api)
         with redirect_stdout(out), redirect_stderr(err):
@@ -188,14 +191,162 @@ class LoopiaTest(unittest.TestCase):
             loopia.log("boom", 3)
         self.assertEqual(out.getvalue(), "<3>boom\n")
 
-    def test_public_address_ignores_private_addresses(self):
+    def test_probe_address_ignores_private_addresses(self):
         sock = mock.MagicMock()
         sock.__enter__.return_value.getsockname.return_value = ("192.168.0.5", 1234)
         with mock.patch.object(loopia.socket, "socket", return_value=sock):
-            self.assertIsNone(loopia.public_address(loopia.socket.AF_INET, "1.1.1.1"))
+            self.assertIsNone(loopia.probe_address(loopia.socket.AF_INET, "1.1.1.1"))
         sock.__enter__.return_value.getsockname.return_value = ("217.208.186.53", 1234)
         with mock.patch.object(loopia.socket, "socket", return_value=sock):
-            self.assertEqual(loopia.public_address(loopia.socket.AF_INET, "1.1.1.1"), "217.208.186.53")
+            self.assertEqual(loopia.probe_address(loopia.socket.AF_INET, "1.1.1.1"), "217.208.186.53")
+
+
+def describe_reply(*interfaces):
+    """A networkd Describe reply: interfaces as (name, [(address, source, flags), ...])."""
+    def addr(a, source, flags):
+        ip = ipaddress.ip_address(a)
+        return {"Family": 2 if ip.version == 4 else 10, "Address": list(ip.packed),
+                "ConfigSource": source, "Flags": flags}
+    return {"Interfaces": [{"Name": n, "Addresses": [addr(*a) for a in addrs]} for n, addrs in interfaces]}
+
+
+class UnixServer:
+    """A one-thread Unix socket server answering each connection with handler(conn)."""
+
+    def __init__(self, handler):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "s")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(self.path)
+        self.sock.listen()
+        self.handler = handler
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                self.handler(conn)
+
+    def close(self):
+        self.sock.close()
+        self.dir.cleanup()
+
+
+def read_until(conn, end):
+    buf = b""
+    while not buf.endswith(end):
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+class NetworkdTest(unittest.TestCase):
+    PUBLIC4, PUBLIC6 = "217.208.186.53", "2001:2040:c00f:15e::8:5bca"
+
+    def serve(self, reply):
+        def handler(conn):
+            request = json.loads(read_until(conn, b"\0").rstrip(b"\0"))
+            self.requests.append(request)
+            conn.sendall(json.dumps(reply).encode() + b"\0")
+        self.requests = []
+        server = UnixServer(handler)
+        self.addCleanup(server.close)
+        return server.path
+
+    def test_reads_public_addresses_over_varlink(self):
+        path = self.serve({"parameters": describe_reply(
+            ("lo", [("127.0.0.1", "foreign", 0), ("::1", "foreign", 0)]),
+            ("enp3s0", [(self.PUBLIC4, "DHCPv4", 0), (self.PUBLIC6, "DHCPv6", 0),
+                        ("fe80::1", "foreign", 0)]),
+            ("enp4s0", [("192.168.0.1", "static", 0)]),
+            ("docker0", [("172.17.0.1", "foreign", 0)]),
+        )})
+        self.assertEqual(loopia.networkd_addresses(path=path), {"A": self.PUBLIC4, "AAAA": self.PUBLIC6})
+        self.assertEqual(self.requests, [{"method": "io.systemd.Network.Describe", "parameters": {}}])
+
+    def test_skips_temporary_deprecated_and_tentative(self):
+        path = self.serve({"parameters": describe_reply(("enp3s0", [
+            (self.PUBLIC4, "DHCPv4", 0),
+            ("2001:db9::1", "NDisc", 0x01),   # temporary (privacy address)
+            ("2001:db9::2", "DHCPv6", 0x20),  # deprecated
+            ("2001:db9::3", "DHCPv6", 0x40),  # tentative
+        ]))})
+        self.assertEqual(loopia.networkd_addresses(path=path), {"A": self.PUBLIC4})
+
+    def test_prefers_the_provider_handed_out_address(self):
+        path = self.serve({"parameters": describe_reply(
+            ("enp3s0", [(self.PUBLIC4, "DHCPv4", 0), ("2001:db9::9", "NDisc", 0)]),
+            ("enp4s0", [("2001:db9::1", "foreign", 0), (self.PUBLIC6, "DHCPv6", 0)]),
+        )})
+        self.assertEqual(loopia.networkd_addresses(path=path)["AAAA"], self.PUBLIC6)
+
+    def test_interface_filter(self):
+        path = self.serve({"parameters": describe_reply(
+            ("enp3s0", [(self.PUBLIC4, "DHCPv4", 0)]),
+            ("wg0", [("198.51.99.7", "static", 0)]),
+        )})
+        self.assertEqual(loopia.networkd_addresses("wg0", path=path), {"A": "198.51.99.7"})
+        self.assertEqual(loopia.networkd_addresses("enp3s0", path=path), {"A": self.PUBLIC4})
+
+    def test_varlink_error_is_an_error(self):
+        path = self.serve({"error": "org.varlink.service.MethodNotFound", "parameters": {}})
+        with self.assertRaisesRegex(loopia.Error, "MethodNotFound"):
+            loopia.networkd_addresses(path=path)
+
+    def test_no_networkd_means_none(self):
+        self.assertIsNone(loopia.networkd_addresses(path="/nonexistent/io.systemd.Network"))
+
+    def test_current_addresses_falls_back_to_the_probe(self):
+        with mock.patch.object(loopia, "networkd_addresses", return_value=None), \
+                mock.patch.object(loopia, "probe_address", side_effect=[self.PUBLIC4, None]):
+            self.assertEqual(loopia.current_addresses(), {"A": self.PUBLIC4})
+
+    def test_interface_without_networkd_is_an_error(self):
+        with mock.patch.object(loopia, "networkd_addresses", return_value=None):
+            with self.assertRaisesRegex(loopia.Error, "networkd"):
+                loopia.current_addresses("enp3s0")
+
+    def test_no_public_ipv4_is_an_error(self):
+        with mock.patch.object(loopia, "networkd_addresses", return_value={"AAAA": self.PUBLIC6}):
+            with self.assertRaisesRegex(loopia.Error, "no public IPv4"):
+                loopia.current_addresses()
+
+
+class EgressTest(unittest.TestCase):
+    """The API through a (fake) egress proxy on a Unix socket."""
+
+    def proxy(self, status):
+        def handler(conn):
+            self.requests.append(read_until(conn, b"\r\n\r\n").decode())
+            reason = {403: "Forbidden", 502: "Bad Gateway"}[status]
+            conn.sendall(f"HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n".encode())
+        self.requests = []
+        server = UnixServer(handler)
+        self.addCleanup(server.close)
+        return server.path
+
+    def test_api_calls_go_through_the_socket_as_connect(self):
+        path = self.proxy(403)
+        api = loopia.Loopia("u", "p", egress=path)
+        with self.assertRaisesRegex(loopia.Error, "403"):
+            api.domains()
+        self.assertTrue(self.requests[0].startswith("CONNECT api.loopia.se:443 HTTP/1.1\r\n"), self.requests)
+
+    def test_missing_socket_is_an_error(self):
+        api = loopia.Loopia("u", "p", egress="/nonexistent/egress.sock")
+        with self.assertRaisesRegex(loopia.Error, "getDomains"):
+            api.domains()
+
+    def test_without_egress_the_api_is_reached_directly(self):
+        api = loopia.Loopia("u", "p")
+        self.assertNotIsInstance(api.api._ServerProxy__transport, loopia.EgressTransport)
 
 
 if __name__ == "__main__":
