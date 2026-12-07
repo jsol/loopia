@@ -1,0 +1,44 @@
+[Unit]
+Description=Point Loopia DNS records at this machine's address
+Documentation=https://github.com/jsol/loopia
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/lib/loopia/loopia.py
+# A dynamic user: nothing needs it to exist between runs.
+DynamicUser=yes
+StateDirectory=loopia
+StateDirectoryMode=0700
+# The Loopia API user; the site provides these files (root:root 0600).
+LoadCredential=username:/etc/loopia/username
+LoadCredential=password:/etc/loopia/password
+
+# It only talks to Loopia's API (HTTPS) and the local resolver.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SocketBindDeny=any
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077

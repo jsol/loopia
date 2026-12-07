@@ -1,0 +1,12 @@
+[Unit]
+Description=Check this machine's address for Loopia DNS every few minutes
+Documentation=https://github.com/jsol/loopia
+
+[Timer]
+# Cheap when nothing changed: the address is read locally, Loopia's API is
+# only called after a change.
+OnBootSec=1min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
